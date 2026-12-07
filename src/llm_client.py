@@ -38,13 +38,13 @@ def _model_to_example_dict(model_cls: type[BaseModel]) -> dict:
                 example[name] = [f"<{name}_item>"]
         elif isinstance(annotation, type) and issubclass(annotation, BaseModel):
             example[name] = _model_to_example_dict(annotation)
-        elif annotation is str or annotation == str:
+        elif annotation is str:
             example[name] = f"<{name}>"
-        elif annotation is int or annotation == int:
+        elif annotation is int:
             example[name] = 0
-        elif annotation is float or annotation == float:
+        elif annotation is float:
             example[name] = 0.0
-        elif annotation is bool or annotation == bool:
+        elif annotation is bool:
             example[name] = True
         else:
             default = field_info.default
@@ -81,6 +81,25 @@ class OllamaClient:
         self.total_tokens_used: int = 0
         self.call_count: int = 0
 
+    def _post_chat(self, messages: list[dict], fmt: str | None = None) -> str:
+        payload = {
+            "model": self.model_name,
+            "messages": messages,
+            "stream": False,
+            "options": {
+                "temperature": self.temperature,
+                "num_predict": self.max_tokens,
+            },
+        }
+        if fmt is not None:
+            payload["format"] = fmt
+        start = time.time()
+        resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=120)
+        resp.raise_for_status()
+        data = resp.json()
+        self._track(data, time.time() - start)
+        return data["message"]["content"]
+
     @retry(
         retry=retry_if_exception_type(
             (ValidationError, json.JSONDecodeError, ConnectionError, requests.RequestException)
@@ -96,25 +115,7 @@ class OllamaClient:
             {"role": "system", "content": f"{system_prompt}\n\nRespond ONLY with a JSON object. Example format:\n{example}"},
             {"role": "user", "content": user_prompt},
         ]
-        start = time.time()
-        resp = requests.post(
-            f"{self.base_url}/api/chat",
-            json={
-                "model": self.model_name,
-                "messages": messages,
-                "format": "json",
-                "stream": False,
-                "options": {
-                    "temperature": self.temperature,
-                    "num_predict": self.max_tokens,
-                },
-            },
-            timeout=120,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        raw = data["message"]["content"]
-        self._track(data, time.time() - start)
+        raw = self._post_chat(messages, fmt="json")
         return response_model.model_validate_json(raw)
 
     @retry(
@@ -129,24 +130,7 @@ class OllamaClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        start = time.time()
-        resp = requests.post(
-            f"{self.base_url}/api/chat",
-            json={
-                "model": self.model_name,
-                "messages": messages,
-                "stream": False,
-                "options": {
-                    "temperature": self.temperature,
-                    "num_predict": self.max_tokens,
-                },
-            },
-            timeout=120,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        self._track(data, time.time() - start)
-        return data["message"]["content"]
+        return self._post_chat(messages)
 
     def _track(self, data: dict, elapsed: float) -> None:
         tokens = data.get("eval_count", 0) + data.get("prompt_eval_count", 0)

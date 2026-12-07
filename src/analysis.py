@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -42,20 +41,15 @@ def load_results(matched: bool = True) -> pd.DataFrame:
     df = df.drop_duplicates(subset=["benchmark", "problem_id", "method", "model"], keep="last")
 
     if matched:
-        # Keep only problems where all methods ran
+        # Keep only problems where all methods ran (vectorized)
         all_methods = set(METHOD_ORDER)
-        keep_ids = []
-        for (bench, model), grp in df.groupby(["benchmark", "model"]):
-            for pid, pgrp in grp.groupby("problem_id"):
-                if set(pgrp["method"].values) >= all_methods:
-                    keep_ids.append((bench, pid, model))
-        
-        # If no matched data (e.g. partial run), allow standard load with warning
-        if not keep_ids:
+        in_order = df["method"].isin(all_methods)
+        counts = df[in_order].groupby(["benchmark", "problem_id", "model"])["method"].nunique()
+        valid_keys = counts[counts >= len(all_methods)].reset_index()[["benchmark", "problem_id", "model"]]
+        if valid_keys.empty:
             logger.warning("No fully matched intersection found. Returning all data.")
         else:
-            keys = pd.DataFrame(keep_ids, columns=["benchmark", "problem_id", "model"])
-            df = df.merge(keys, on=["benchmark", "problem_id", "model"])
+            df = df.merge(valid_keys, on=["benchmark", "problem_id", "model"])
 
     df["method_label"] = df["method"].map(METHOD_LABELS)
     df["bench_label"] = df["benchmark"].map(BENCH_LABELS)
@@ -96,15 +90,12 @@ def compute_cgcot_diagnostics(df: pd.DataFrame) -> pd.DataFrame:
     ).reset_index()
     
     metrics["crash_rate"] = (metrics["steps_crashed"] / metrics["steps_total"].clip(lower=1) * 100).round(1)
+    metrics["reliability_score"] = (100.0 - metrics["crash_rate"]).round(1)
     metrics["verification_rate"] = (metrics["steps_verified"] / metrics["steps_total"].clip(lower=1) * 100).round(1)
-    metrics["disagreement_rate"] = (metrics["steps_disagreed"] / metrics["steps_verified"].clip(lower=1) * 100).round(1)
+    checked = (metrics["steps_verified"] + metrics["steps_disagreed"]).clip(lower=1)
+    metrics["disagreement_rate"] = (metrics["steps_disagreed"] / checked * 100).round(1)
     metrics["recovery_rate"] = (metrics["steps_recovered"] / metrics["steps_disagreed"].clip(lower=1) * 100).round(1)
-    
-    # Add Crash Rate
-    if "steps_crashed" in df.columns:
-         metrics["steps_crashed"] = df["steps_crashed"].sum()
-         metrics["crash_rate"] = (metrics["steps_crashed"] / metrics["steps_total"].clip(lower=1) * 100).round(1)
-    
+
     return metrics
 
 
@@ -174,12 +165,10 @@ def report_system_errors(df: pd.DataFrame):
 def bootstrap_ci(a: np.ndarray, b: np.ndarray, n_boot: int = 1000, alpha: float = 0.05):
     """Paired bootstrap for difference in means (a - b)."""
     rng = np.random.default_rng(42)
-    n = len(a)
-    diffs = []
-    for _ in range(n_boot):
-        idx = rng.integers(0, n, size=n)
-        diffs.append(a[idx].mean() - b[idx].mean())
-    diffs = np.array(diffs)
+    diff = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    n = len(diff)
+    idx = rng.integers(0, n, size=(n_boot, n))
+    diffs = diff[idx].mean(axis=1)
     lo, hi = np.percentile(diffs, [100 * alpha / 2, 100 * (1 - alpha / 2)])
     p = (np.abs(diffs) < np.abs(diffs.mean())).mean()  # approximate two-sided p
     return float(diffs.mean()), float(lo), float(hi), float(p)
@@ -191,7 +180,7 @@ def mcnemar_test(a_correct: np.ndarray, b_correct: np.ndarray):
     b10 = int(((a_correct == 0) & (b_correct == 1)).sum())
     if b01 + b10 == 0:
         return 0.0, 1.0
-    chi2 = (abs(b01 - b10) - 1) ** 2 / (b01 + b10)
+    chi2 = max(0, abs(b01 - b10) - 1) ** 2 / (b01 + b10)
     p = 1 - stats.chi2.cdf(chi2, df=1)
     return float(chi2), float(p)
 
@@ -293,34 +282,6 @@ def fig_reliability_gap(df: pd.DataFrame, save: bool = True):
         fig.savefig(path, dpi=300)
         logger.info("Saved %s", path)
     return fig
-
-def full_analysis():
-    """Run full analysis pipeline."""
-    df = load_results(matched=False)
-    print(f"Loaded {len(df)} rows.")
-
-    # 1. Main Results Table (Stdout + LaTeX)
-    print("\n=== ACCURACY TABLE ===")
-    acc_tbl = compute_accuracy_table(df)
-    print(acc_tbl.to_string())
-    
-    # 2. System Errors
-    report_system_errors(df)
-
-    # 3. LaTeX Generation
-    generate_latex_table(df)
-
-    # 4. Figures
-    print("\n=== SYMMETRIC DIAGNOSTICS ===")
-    diag = compute_cgcot_diagnostics(df)
-    print(diag.to_string())
-    
-    fig_main_results(df)
-    fig_reliability_gap(df)
-    
-    print(f"\nFigures saved to {FIGURES_DIR}/")
-    print("Analysis complete.")
-
 
 # ── Report ──────────────────────────────────────────────────────────
 

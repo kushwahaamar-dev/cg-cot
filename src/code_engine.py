@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import subprocess
-import tempfile
+import sys
 import textwrap
-from pathlib import Path
+from functools import lru_cache
 
 from .config import CODE_EXEC_TIMEOUT_S
 from .models import CodeResult, ReasoningStep
@@ -16,11 +17,45 @@ logger = logging.getLogger(__name__)
 
 # ── Blocked imports (safety) ────────────────────────────────────────
 
+_BLOCKED_MODULES = frozenset({
+    "os", "sys", "shutil", "subprocess", "socket",
+    "http", "urllib", "pathlib", "signal", "ctypes", "importlib",
+})
+
 _BLOCKED_IMPORTS = re.compile(
-    r"\b(import\s+(os|sys|shutil|subprocess|socket|http|urllib|pathlib|signal|ctypes)"
-    r"|from\s+(os|sys|shutil|subprocess|socket|http|urllib|pathlib|signal|ctypes)\s+import)",
+    r"\b(?:import\s+[^;\n]*\b(?:os|sys|shutil|subprocess|socket|http|urllib|pathlib|signal|ctypes|importlib)\b"
+    r"|from\s+(?:os|sys|shutil|subprocess|socket|http|urllib|pathlib|signal|ctypes|importlib)(?:\.\w+)*\s+import"
+    r"|__import__\s*\()",
     re.IGNORECASE,
 )
+
+_RE_USES_SYMPY = re.compile(r"\bsympy\b")
+_BOOL_MAP = {
+    "true": "true", "false": "false",
+    "yes": "true", "no": "false",
+    "unknown": "unknown", "uncertain": "unknown",
+}
+_SYMPY_FUNCS = None
+
+
+def _has_blocked_import(code: str) -> bool:
+    """Return True if *code* imports a forbidden module or calls __import__."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return bool(_BLOCKED_IMPORTS.search(code))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split(".")[0] in _BLOCKED_MODULES for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and node.module.split(".")[0] in _BLOCKED_MODULES:
+                return True
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                return True
+    return False
 
 
 # ── Prompt for code translation ─────────────────────────────────────
@@ -61,40 +96,30 @@ def build_translation_prompt(step: ReasoningStep) -> tuple[str, str]:
 
 def execute_code(code: str, timeout: int = CODE_EXEC_TIMEOUT_S) -> CodeResult:
     """Run *code* in an isolated subprocess, return captured output."""
-    # Safety: reject dangerous imports
-    if _BLOCKED_IMPORTS.search(code):
+    if _has_blocked_import(code):
         return CodeResult(
             executed=False,
             stderr="Blocked: code contains forbidden imports.",
         )
 
-    try:
-        # Write to a temp file to avoid shell-escaping issues
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", delete=False
-        ) as f:
-            # Prepend standard imports to avoid trivial failures
-            f.write("import math\nimport sympy\n" + code)
-            tmp_path = f.name
+    prefix = "import math\n"
+    if _RE_USES_SYMPY.search(code):
+        prefix += "import sympy\n"
 
+    try:
         result = subprocess.run(
-            ["python3", tmp_path],
+            [sys.executable, "-c", prefix + code],
             capture_output=True,
             text=True,
             timeout=timeout,
-            # Inherit env so we can find installed packages like sympy
         )
-        Path(tmp_path).unlink(missing_ok=True)
-
-        is_success = (result.returncode == 0)
         return CodeResult(
-            executed=is_success,
+            executed=(result.returncode == 0),
             stdout=result.stdout.strip(),
             stderr=result.stderr.strip(),
             timed_out=False,
         )
     except subprocess.TimeoutExpired:
-        Path(tmp_path).unlink(missing_ok=True)
         return CodeResult(executed=False, timed_out=True, stderr="Timed out.")
     except Exception as exc:
         return CodeResult(executed=False, stderr=str(exc))
@@ -109,21 +134,30 @@ def _normalize(s: str) -> str:
 
 def _try_float(s: str) -> float | None:
     """Parse a string as float, return None on failure."""
-    s = s.replace(",", "").strip()
     try:
-        return float(s)
+        return float(s.replace(",", "").strip())
     except (ValueError, TypeError):
         return None
 
+
+def _get_sympy():
+    global _SYMPY_FUNCS
+    if _SYMPY_FUNCS is None:
+        from sympy import simplify, sympify
+        _SYMPY_FUNCS = (sympify, simplify)
+    return _SYMPY_FUNCS
+
+
+@lru_cache(maxsize=1024)
 def _try_sympy_eq(a: str, b: str) -> bool | None:
     """Check symbolic equality via SymPy (e.g. 1/2 == 0.5)."""
+    if not a or not b or "$" in a or "$" in b or len(a.split()) > 6 or len(b.split()) > 6:
+        return None
     try:
-        from sympy import simplify, sympify
-        from sympy.parsing.latex import parse_latex # specific for latex
-        # robust parse
+        sympify, simplify = _get_sympy()
         sa = sympify(a, evaluate=False)
         sb = sympify(b, evaluate=False)
-        return simplify(sa - sb) == 0
+        return bool(simplify(sa - sb) == 0)
     except Exception:
         return None
 
@@ -137,9 +171,7 @@ def compare_nl_and_code(
     Mutates and returns *code_result* with `agrees_with_nl` (True/False/None).
     """
     if not code_result.executed or not code_result.stdout:
-        # Execution failed or no output -> UNKNOWN (None)
-        # CRITICAL FIX: Do NOT return True here.
-        code_result.agrees_with_nl = None 
+        code_result.agrees_with_nl = None
         return code_result
 
     code_out = code_result.stdout.splitlines()[-1].strip()
@@ -148,8 +180,8 @@ def compare_nl_and_code(
     nl_norm = _normalize(nl_conclusion)
     code_norm = _normalize(code_out)
 
-    # Exact match
-    if nl_norm == code_norm:
+    # Exact match (only when non-empty)
+    if nl_norm and nl_norm == code_norm:
         code_result.agrees_with_nl = True
         return code_result
 
@@ -159,25 +191,22 @@ def compare_nl_and_code(
     if nl_f is not None and code_f is not None:
         code_result.agrees_with_nl = abs(nl_f - code_f) < 1e-6
         return code_result
-    
-    # SymPy symbolic comparison
-    # Try sympify on raw strings
-    is_eq = _try_sympy_eq(nl_norm, code_norm)
-    if is_eq is True:
-        code_result.agrees_with_nl = True
-        return code_result
 
-    # Boolean / label comparison
-    bool_map = {"true": "true", "false": "false", "yes": "true", "no": "false",
-                "unknown": "unknown", "uncertain": "unknown"}
-    nl_bool = bool_map.get(nl_norm)
-    code_bool = bool_map.get(code_norm)
+    # Boolean / label comparison (before SymPy to avoid unnecessary symbolic parsing)
+    nl_bool = _BOOL_MAP.get(nl_norm)
+    code_bool = _BOOL_MAP.get(code_norm)
     if nl_bool and code_bool:
         code_result.agrees_with_nl = nl_bool == code_bool
         return code_result
 
-    # Containment check (e.g. code prints "The answer is 42", NL says "42")
-    if nl_norm in code_norm or code_norm in nl_norm:
+    # SymPy symbolic comparison
+    is_eq = _try_sympy_eq(nl_norm, code_norm)
+    if is_eq is not None:
+        code_result.agrees_with_nl = is_eq
+        return code_result
+
+    # Containment check (only when both normalized strings are non-empty)
+    if nl_norm and code_norm and (nl_norm in code_norm or code_norm in nl_norm):
         code_result.agrees_with_nl = True
         return code_result
 

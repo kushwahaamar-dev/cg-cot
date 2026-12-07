@@ -8,7 +8,7 @@ import time
 
 from ..code_engine import build_translation_prompt, compare_nl_and_code, execute_code
 from ..config import MAX_REGEN_ATTEMPTS, MODEL_VERIFIER
-from ..evaluator import extract_answer
+from ..evaluator import check_answer, extract_answer
 from ..llm_client import make_client
 from ..models import (
     BenchmarkProblem,
@@ -246,7 +246,6 @@ class SymmetricCGCoT:
                 error=str(exc),
             )
 
-        from ..evaluator import check_answer
         correct = check_answer(predicted, problem.answer, problem.benchmark)
         
         total_tokens = (reasoner_client.total_tokens_used + self.verifier_client.total_tokens_used) - tokens_before

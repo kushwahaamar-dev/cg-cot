@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-import textwrap
 import time
 from collections import Counter
 
 from ..config import SC_K, SC_TEMPERATURE
-from ..evaluator import extract_answer
+from ..evaluator import check_answer, extract_answer
 from ..models import BenchmarkProblem, ExperimentRow, MethodName
+from .cot import COT_SYSTEM
 
-# ── Prompts (same as CoT) ──────────────────────────────────────────
-
-SC_SYSTEM = textwrap.dedent("""\
-You are a precise problem-solving assistant.
-Solve the problem step by step, showing your full reasoning.
-After your reasoning, clearly state your final answer on the last line
-in the format: "Final Answer: <answer>"
-""")
+SC_SYSTEM = COT_SYSTEM
 
 
 # ── Method ──────────────────────────────────────────────────────────
@@ -43,7 +36,6 @@ class SelfConsistency:
                 ans = extract_answer(raw, problem.benchmark)
                 answers.append(ans)
         except Exception as exc:
-            llm.temperature = original_temp
             return ExperimentRow(
                 benchmark=problem.benchmark.value,
                 problem_id=problem.id,
@@ -62,7 +54,6 @@ class SelfConsistency:
         else:
             predicted = ""
 
-        from ..evaluator import check_answer
         correct = check_answer(predicted, problem.answer, problem.benchmark)
 
         return ExperimentRow(

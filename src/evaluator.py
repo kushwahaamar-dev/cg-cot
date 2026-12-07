@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import logging
 import re
 
 from .models import BenchmarkName
 
-logger = logging.getLogger(__name__)
+_RE_HASH_NUM = re.compile(r"####\s*(-?[\d,]+\.?\d*)")
+_RE_NUM = re.compile(r"-?[\d,]+\.?\d*")
+_RE_LATEX_WRAPPER = re.compile(r"\\(?:text|mathrm|mathbf)\{([^}]*)\}")
+_SYMPY_LATEX = None
 
 
 # ── Extraction helpers ──────────────────────────────────────────────
@@ -31,16 +33,13 @@ def _extract_boxed(text: str) -> str | None:
 
 def _extract_number(text: str) -> str | None:
     """Find the last standalone number (possibly negative, decimal) in text."""
-    # First try #### pattern (GSM8K style)
-    m = re.search(r"####\s*(-?[\d,]+\.?\d*)", text)
+    m = _RE_HASH_NUM.search(text)
     if m:
         return m.group(1).replace(",", "")
-    # Then try boxed pattern (MATH style)
     boxed = _extract_boxed(text)
     if boxed is not None:
         return boxed
-    # Last number in text
-    nums = re.findall(r"-?[\d,]+\.?\d*", text)
+    nums = _RE_NUM.findall(text)
     if nums:
         return nums[-1].replace(",", "")
     return None
@@ -58,39 +57,40 @@ def _extract_label(text: str) -> str | None:
 def _normalize_math_answer(s: str) -> str:
     """Light normalization for MATH answers."""
     s = s.strip()
-    s = s.replace("\\$", "").replace("$", "")
-    s = s.replace("\\%", "").replace("%", "")
-    s = s.replace("\\!", "").replace("\\ ", " ")
-    # Strip \text{...} wrapper but keep content
-    s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
-    s = re.sub(r"\\mathrm\{([^}]*)\}", r"\1", s)
-    s = re.sub(r"\\mathbf\{([^}]*)\}", r"\1", s)
-    s = s.replace("\\left", "").replace("\\right", "")
-    s = s.replace("\\,", "")
-    s = s.replace("\\dfrac", "\\frac")
-    s = s.strip()
-    return s
+    if "\\" in s:
+        s = s.replace("\\$", "").replace("\\%", "").replace("\\!", "")
+        s = s.replace("\\ ", " ").replace("\\,", "")
+        s = s.replace("\\left", "").replace("\\right", "").replace("\\dfrac", "\\frac")
+        s = _RE_LATEX_WRAPPER.sub(r"\1", s)
+    if "$" in s:
+        s = s.replace("$", "")
+    if "%" in s:
+        s = s.replace("%", "")
+    return s.strip()
 
 
 def _try_numeric_eq(a: str, b: str) -> bool | None:
     """Compare two strings as floats if possible."""
     try:
-        fa = float(a.replace(",", ""))
-        fb = float(b.replace(",", ""))
-        return abs(fa - fb) < 1e-6
+        return abs(float(a.replace(",", "")) - float(b.replace(",", ""))) < 1e-6
     except (ValueError, TypeError):
         return None
 
 
 def _try_sympy_eq(a: str, b: str) -> bool | None:
     """Compare via SymPy parse + simplify (for equivalent math expressions)."""
+    global _SYMPY_LATEX
     try:
-        from sympy.parsing.latex import parse_latex
-        from sympy import simplify, Rational
-
+        if _SYMPY_LATEX is None:
+            from sympy import simplify
+            from sympy.parsing.latex import parse_latex
+            _SYMPY_LATEX = (parse_latex, simplify)
+        parse_latex, simplify = _SYMPY_LATEX
         ea = parse_latex(a)
         eb = parse_latex(b)
-        return simplify(ea - eb) == 0
+        if ea == eb:
+            return True
+        return bool(simplify(ea - eb) == 0)
     except Exception:
         return None
 
@@ -104,7 +104,6 @@ def extract_answer(raw_response: str, benchmark: BenchmarkName) -> str:
         return num if num is not None else raw_response.strip()
 
     if benchmark == BenchmarkName.MATH:
-        # Try boxed first (handles nested braces), then last number
         boxed = _extract_boxed(raw_response)
         if boxed is not None:
             return _normalize_math_answer(boxed)
@@ -122,34 +121,25 @@ def check_answer(predicted: str, ground_truth: str, benchmark: BenchmarkName) ->
     """Return True if *predicted* matches *ground_truth* for the benchmark."""
     pred = predicted.strip()
     gt = ground_truth.strip()
-
     if not pred or not gt:
         return False
 
-    # ── GSM8K: numeric equality ─────────────────────────────────
     if benchmark == BenchmarkName.GSM8K:
         result = _try_numeric_eq(pred, gt)
         return result if result is not None else pred == gt
 
-    # ── MATH: multi-strategy comparison ─────────────────────────
     if benchmark == BenchmarkName.MATH:
         pred_n = _normalize_math_answer(pred)
         gt_n = _normalize_math_answer(gt)
-        # exact string
         if pred_n == gt_n:
             return True
-        # numeric
         result = _try_numeric_eq(pred_n, gt_n)
         if result is not None:
             return result
-        # SymPy
         result = _try_sympy_eq(pred_n, gt_n)
-        if result is not None:
-            return result
-        return False
+        return bool(result) if result is not None else False
 
-    # ── FOLIO: label match ──────────────────────────────────────
     if benchmark == BenchmarkName.FOLIO:
-        return pred.lower().strip() == gt.lower().strip()
+        return pred.lower() == gt.lower()
 
     return pred == gt

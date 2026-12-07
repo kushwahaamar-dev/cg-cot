@@ -6,7 +6,7 @@ import textwrap
 import time
 
 from ..code_engine import execute_code
-from ..evaluator import extract_answer
+from ..evaluator import check_answer, extract_answer
 from ..models import BenchmarkProblem, CodeTranslation, ExperimentRow, MethodName
 
 # ── Prompts ─────────────────────────────────────────────────────────
@@ -55,7 +55,6 @@ class ProgramOfThought:
                 error=str(exc),
             )
 
-        from ..evaluator import check_answer
         correct = check_answer(predicted, problem.answer, problem.benchmark)
 
         return ExperimentRow(

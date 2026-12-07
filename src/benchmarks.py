@@ -9,16 +9,18 @@ import re
 from datasets import load_dataset
 
 from .config import BENCHMARK_SIZES, SEED
+from .evaluator import _extract_boxed
 from .models import BenchmarkName, BenchmarkProblem
 
 logger = logging.getLogger(__name__)
+_RE_GSM8K_ANSWER = re.compile(r"####\s*(-?[\d,]+)")
 
 
 # ── Answer extraction helpers ───────────────────────────────────────
 
 def _extract_gsm8k_answer(answer_text: str) -> str:
     """Pull the number after '####' in GSM8K answer strings."""
-    match = re.search(r"####\s*(-?[\d,]+)", answer_text)
+    match = _RE_GSM8K_ANSWER.search(answer_text)
     if match:
         return match.group(1).replace(",", "").strip()
     return answer_text.strip()
@@ -26,20 +28,8 @@ def _extract_gsm8k_answer(answer_text: str) -> str:
 
 def _extract_math_answer(solution_text: str) -> str:
     """Pull content from \\boxed{...} in MATH solutions."""
-    # Handle nested braces: find the outermost \boxed{...}
-    idx = solution_text.rfind("\\boxed{")
-    if idx == -1:
-        return solution_text.strip()
-    depth = 0
-    start = idx + len("\\boxed{")
-    for i in range(start, len(solution_text)):
-        if solution_text[i] == "{":
-            depth += 1
-        elif solution_text[i] == "}":
-            if depth == 0:
-                return solution_text[start:i].strip()
-            depth -= 1
-    return solution_text[start:].strip()
+    boxed = _extract_boxed(solution_text)
+    return boxed if boxed is not None else solution_text.strip()
 
 
 # ── Loaders ─────────────────────────────────────────────────────────
